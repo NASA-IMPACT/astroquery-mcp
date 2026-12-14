@@ -56,10 +56,10 @@ def test_compact_query(preset="standard"):
     print("=" * 70)
 
     try:
-        result = query_ads_compact("NGC 3783", fields=preset, max_results=10)
+        result = query_ads_compact("NGC 3783", fields=preset, max_rows=10)
 
         if result.get("success"):
-            count = result.get("count", 0)
+            count = result.get("row_count", 0)
             tokens = estimate_tokens(result)
 
             print(f"✓ Query successful")

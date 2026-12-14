@@ -50,11 +50,11 @@ def test_compact_query():
         result = query_ads_compact(
             "NGC 3783",
             fields="minimal",
-            max_results=3,
+            max_rows=3,
         )
 
         print(f"✓ Query successful")
-        print(f"  Results found: {result.get('count', 0)}")
+        print(f"  Results found: {result.get('row_count', 0)}")
         print(f"  Fields returned: {result.get('fields', [])}")
         print(f"  Preset used: {result.get('preset', 'unknown')}")
 
@@ -84,11 +84,11 @@ def test_paper_details(bibcode=None):
     test_bibcode = bibcode or "2020ApJ...901..151S"
 
     try:
-        result = get_paper_details(test_bibcode, fields=None)
+        result = get_paper_details(test_bibcode)
 
         print(f"✓ Paper lookup successful")
         print(f"  Bibcode: {result.get('bibcode', 'unknown')}")
-        print(f"  Results: {result.get('count', 0)}")
+        print(f"  Results: {result.get('row_count', 0)}")
 
         if result.get('results'):
             paper = result['results'][0]

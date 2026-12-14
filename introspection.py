@@ -148,6 +148,95 @@ def extract_param_description(docstring: str, param_name: str) -> str:
     return ""
 
 
+def load_class(class_path: str) -> Any:
+    """Import the class or instance a registry path points at (e.g. 'astroquery.simbad.Simbad')."""
+    parts = class_path.rsplit(".", 1)
+    if len(parts) == 2:
+        return getattr(importlib.import_module(parts[0]), parts[1])
+    return importlib.import_module(class_path)
+
+
+def _is_exposed(cls: Any, method_name: str) -> bool:
+    """Whether a method is offered to clients: public, callable and query-like."""
+    if method_name.startswith("_") or method_name in SKIP_METHODS:
+        return False
+
+    # Skip properties without evaluating them: some query network services on
+    # access (e.g. Simbad.hardlimit fetches TAP capabilities), and one failing
+    # would otherwise abort introspection of the whole class
+    try:
+        static_attr = inspect.getattr_static(cls, method_name)
+    except AttributeError:
+        return False
+    if isinstance(static_attr, property):
+        return False
+
+    try:
+        method = getattr(cls, method_name, None)
+    except Exception as e:
+        logger.debug(f"Could not access {method_name}: {e}")
+        return False
+    if method is None or not callable(method):
+        return False
+
+    # Focus on query-like methods and special methods
+    matches_prefix = any(method_name.startswith(p) or method_name == p.rstrip("_")
+                         for p in QUERY_METHOD_PREFIXES)
+    is_special_method = method_name in ALWAYS_INCLUDE_METHODS
+    is_useful_classmethod = isinstance(static_attr, (classmethod, staticmethod))
+    return matches_prefix or is_special_method or is_useful_classmethod
+
+
+def _describe_method(module_name: str, class_name: str, method_name: str, method: Callable) -> FunctionInfo:
+    sig = inspect.signature(method)
+    docstring = inspect.getdoc(method) or ""
+
+    # Get type hints if available
+    try:
+        hints = get_type_hints(method)
+    except Exception:
+        hints = {}
+
+    params = []
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "cls"):
+            continue
+        params.append(ParameterInfo(
+            name=param_name,
+            type_hint=get_type_hint_str(hints.get(param_name, param.annotation)),
+            default=param.default if param.default is not inspect.Parameter.empty else None,
+            has_default=param.default is not inspect.Parameter.empty,
+            description=extract_param_description(docstring, param_name),
+        ))
+
+    return FunctionInfo(
+        module_name=module_name,
+        class_name=class_name,
+        method_name=method_name,
+        full_name=f"{module_name}_{method_name}",
+        description=docstring.split("\n")[0] if docstring else f"{class_name}.{method_name}",
+        parameters=params,
+        callable=method,
+        kind=function_kind(method_name),
+    )
+
+
+def introspect_object(module_name: str, cls: Any, class_name: str) -> list[FunctionInfo]:
+    """List the methods of an already-loaded class or instance that are offered to clients.
+
+    This list is the allowlist: the executor only runs functions that appear in it.
+    """
+    functions = []
+    for method_name in dir(cls):
+        if not _is_exposed(cls, method_name):
+            continue
+        try:
+            functions.append(_describe_method(module_name, class_name, method_name, getattr(cls, method_name)))
+        except Exception as e:
+            logger.debug(f"Could not introspect {class_name}.{method_name}: {e}")
+    return functions
+
+
 def introspect_class(module_name: str, class_path: str) -> list[FunctionInfo]:
     """Introspect a class and extract callable methods.
 
@@ -156,105 +245,15 @@ def introspect_class(module_name: str, class_path: str) -> list[FunctionInfo]:
         class_path: Full import path (e.g., 'astroquery.simbad.Simbad')
 
     Returns:
-        List of FunctionInfo for exposed methods.
+        List of FunctionInfo for exposed methods; empty if the class cannot be imported.
     """
-    functions = []
-
     try:
-        # Import the module and get the class
-        parts = class_path.rsplit(".", 1)
-        if len(parts) == 2:
-            module_path, class_name = parts
-            module = importlib.import_module(module_path)
-            cls = getattr(module, class_name)
-        else:
-            module = importlib.import_module(class_path)
-            cls = module
-            class_name = class_path.split(".")[-1]
-
-        # Get all methods
-        for method_name in dir(cls):
-            # Skip private/internal methods
-            if method_name.startswith("_") or method_name in SKIP_METHODS:
-                continue
-
-            # Skip properties without evaluating them: some query network services on
-            # access (e.g. Simbad.hardlimit fetches TAP capabilities), and one failing
-            # would otherwise abort introspection of the whole class
-            try:
-                static_attr = inspect.getattr_static(cls, method_name)
-            except AttributeError:
-                continue
-            if isinstance(static_attr, property):
-                continue
-
-            try:
-                method = getattr(cls, method_name, None)
-            except Exception as e:
-                logger.debug(f"Could not access {class_name}.{method_name}: {e}")
-                continue
-            if method is None or not callable(method):
-                continue
-
-            # Focus on query-like methods and special methods
-            matches_prefix = any(method_name.startswith(p) or method_name == p.rstrip("_")
-                               for p in QUERY_METHOD_PREFIXES)
-            is_special_method = method_name in ALWAYS_INCLUDE_METHODS
-            is_useful_classmethod = isinstance(inspect.getattr_static(cls, method_name), (classmethod, staticmethod))
-
-            if not (matches_prefix or is_special_method or is_useful_classmethod):
-                continue
-
-            # Extract function info
-            try:
-                sig = inspect.signature(method)
-                docstring = inspect.getdoc(method) or ""
-
-                # Get type hints if available
-                try:
-                    hints = get_type_hints(method)
-                except Exception:
-                    hints = {}
-
-                # Extract parameters
-                params = []
-                for param_name, param in sig.parameters.items():
-                    if param_name in ("self", "cls"):
-                        continue
-
-                    param_info = ParameterInfo(
-                        name=param_name,
-                        type_hint=get_type_hint_str(hints.get(param_name, param.annotation)),
-                        default=param.default if param.default is not inspect.Parameter.empty else None,
-                        has_default=param.default is not inspect.Parameter.empty,
-                        description=extract_param_description(docstring, param_name),
-                    )
-                    params.append(param_info)
-
-                # Create function info
-                full_name = f"{module_name}_{method_name}"
-                func_info = FunctionInfo(
-                    module_name=module_name,
-                    class_name=class_name,
-                    method_name=method_name,
-                    full_name=full_name,
-                    description=docstring.split("\n")[0] if docstring else f"{class_name}.{method_name}",
-                    parameters=params,
-                    callable=method,
-                    kind=function_kind(method_name),
-                )
-                functions.append(func_info)
-
-            except Exception as e:
-                logger.debug(f"Could not introspect {class_name}.{method_name}: {e}")
-                continue
-
+        return introspect_object(module_name, load_class(class_path), class_path.rsplit(".", 1)[-1])
     except ImportError as e:
         logger.warning(f"Could not import {class_path}: {e}")
     except Exception as e:
         logger.warning(f"Error introspecting {class_path}: {e}")
-
-    return functions
+    return []
 
 
 def discover_all_functions() -> dict[str, list[FunctionInfo]]:

@@ -7,12 +7,25 @@ uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- `astroquery_execute` only runs functions that `astroquery_list_functions` shows for the
+  module. Previously it ran any attribute by name, including private helpers and low-level
+  request methods the listing hides.
 - Auth diagnostics no longer log any part of a secret. Previously `get_token()` logged the
   first 10 characters of every `API*`/`ADS*` environment variable when a token was missing, and
   `configure_astroquery_auth()` logged the first 10 characters of `ADS.TOKEN` and `API_DEV_KEY`.
   Logs now show variable names and whether a token is set, never the value.
 
 ### Added
+- Uniform size limits on every tool that returns rows. `astroquery_execute`,
+  `ads_query_compact` and `ads_get_paper` take `max_rows` and/or `max_items` (elements kept in
+  a list-valued field such as authors, citing bibcodes or an array cell; default 50, or 10 for
+  `ads_query_compact`) and report cuts the same way: `row_count`, `truncated`, `total_rows`,
+  `truncated_columns` and `limits`. Defaults can be set in the config file under `limits:`.
+- `ads_get_paper`: `include_citations` (default off) and `max_items`.
+- `astroquery_get_function_info` reports `row_limit_in_query`: how `max_rows` reaches the
+  archive for that function.
+- `limits.py` (the `Limits` object and the rules for putting a row limit into a query) and
+  `serialization.py` (result serialization, moved out of `executor.py`).
 - Science products are returned as artifacts instead of being put into the model context.
   FITS images and spectra, downloaded files, binary payloads and large arrays are saved in an
   artifact store (per-user cache dir; `ASTROQUERY_MCP_ARTIFACT_DIR` or config `artifacts.dir`
@@ -39,6 +52,27 @@ uses [Semantic Versioning](https://semver.org/).
 - `CHANGELOG.md`.
 
 ### Changed
+- `max_rows` is sent to the archive with the query instead of being applied after the full
+  result was downloaded: `ROW_LIMIT` (SIMBAD, VizieR, Gaia), `pagesize` with `page=1` (MAST),
+  `maxrec` (TAP/SIA queries), or `TOP n` added to ADQL/SQL that has none (Gaia `launch_job`,
+  ESA Hubble, XMM-Newton, SDSS `query_sql`). One extra row is requested to detect truncation;
+  when it comes back `total_rows` is `null`, since the archive was not asked for the full count.
+  A 2° SIMBAD cone search now fetches 21 rows instead of 58,928, and a 1° MAST region search
+  peaks at about 145 MB of memory instead of about 7.5 GB. Functions without such a
+  mechanism are still cut after the result arrives. Raising `max_rows` now also lifts the
+  archives' own defaults (VizieR and Gaia stop at 50 rows, ADS at 10).
+- `ads_get_paper` no longer returns the list of citing papers unless `include_citations=True`
+  (`citation_count` is always returned), and list fields (authors, affiliations, citations)
+  are cut to `max_items`. A paper with 14,000 citations went from about 420 KB to about 7 KB.
+  Its response also gains `year` and `keyword`.
+- `ads_query_compact`: `max_results` is renamed `max_rows`; the response has `row_count`,
+  `total_rows` and `truncated_columns` in place of `count` and `total_found`. The field preset,
+  row count and `sort` are now sent to ADS: before, `sort` was ignored (results came back
+  newest first), and `first_author`, `year` and `keyword` were silently missing from the
+  presets. Long author lists are cut without the `"... and N more"` entry; the cut is reported
+  in `truncated_columns`. A search with no matches returns an empty list instead of an error.
+- `astroquery_list_functions` and `astroquery_get_function_info` for one module import only
+  that module instead of every archive.
 - GitHub Actions updated to Node.js 24 releases (checkout v7, setup-uv v10.3.0, upload-artifact v7,
   download-artifact v8, upload-pages-artifact v5, deploy-pages v5); Node.js 20 is deprecated on GitHub.
 - `astroquery_execute`'s `max_rows` (default 20) now applies to every table in every result,

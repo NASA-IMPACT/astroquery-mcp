@@ -26,11 +26,11 @@ def test_workflow():
     result1 = query_ads_compact(
         query_string="NGC 3783 X-ray",
         fields="minimal",
-        max_results=5,
+        max_rows=5,
     )
 
     if result1.get("success"):
-        print(f"✓ Found {result1['count']} papers")
+        print(f"✓ Found {result1['row_count']} papers")
         print(f"  Fields: {', '.join(result1['fields'])}")
         print(f"  First result: {result1['results'][0]['title'][0][:60]}...")
     else:
@@ -44,11 +44,11 @@ def test_workflow():
     result2 = query_ads_compact(
         query_string="NGC 3783 X-ray",
         fields="standard",
-        max_results=3,
+        max_rows=3,
     )
 
     if result2.get("success"):
-        print(f"✓ Found {result2['count']} papers")
+        print(f"✓ Found {result2['row_count']} papers")
         print(f"  Fields: {', '.join(result2['fields'])}")
 
         paper = result2['results'][0]
@@ -68,7 +68,7 @@ def test_workflow():
     bibcode = result2['results'][0]['bibcode']
     print(f"  Looking up: {bibcode}")
 
-    result3 = get_paper_details(bibcode, fields=None)
+    result3 = get_paper_details(bibcode)
 
     if result3.get("success"):
         paper = result3['results'][0]
