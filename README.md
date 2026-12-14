@@ -164,7 +164,7 @@ For astroquery, we handle:
 
 ### Step 3: Customize Result Serialization
 
-Edit `executor.py`'s `serialize_result()` to convert package-specific types to JSON:
+Edit `serialization.py`'s `serialize_result()` to convert package-specific types to JSON:
 
 ```python
 def serialize_result(result: Any) -> Any:
@@ -305,14 +305,59 @@ export API_DEV_KEY="your-ads-token"
 export MAST_TOKEN="your-mast-token"
 ```
 
-### Result Size (`max_rows`)
+### Result Size Limits
 
-`astroquery_execute` keeps at most `max_rows` rows (default 20) in **every** table of a result,
-for all modules: a single table, a list of tables (VizieR), or tables nested in a dict (Gaia
-`load_data`). Each table reports `row_count` (rows returned), `total_rows` and `truncated`.
-Raise `max_rows` or narrow the query (smaller radius, filters, `TOP` in ADQL) to get more rows.
-For example, a MAST `get_product_list` with 6,342 products drops from about 4.1 million
-characters to about 14,000 with the default.
+Every tool that returns rows takes the same two limits and reports what it cut in the same way.
+
+| Limit | What it caps | `astroquery_execute` | `ads_query_compact` | `ads_get_paper` |
+|---|---|---|---|---|
+| `max_rows` | Rows per table / papers per search | 20 | 10 | (one paper) |
+| `max_items` | Elements in a list-valued field: authors, citing bibcodes, array cells | 50 | 10 | 50 |
+
+Responses carry `row_count` (rows returned), `truncated`, `total_rows`, `truncated_columns`
+(fields whose lists or text were shortened, with the longest length seen) and `limits` (the
+values that were used). The limits apply to **every** table of a result: a single table, a list
+of tables (VizieR), or tables nested in a dict (Gaia `load_data`).
+
+**The row limit goes into the query.** Where an archive has a way to say "at most N rows", the
+server uses it, so the full result is never downloaded or held in memory:
+
+| How | Archives |
+|---|---|
+| `ROW_LIMIT` / `NROWS` attribute, set for the one call | SIMBAD, VizieR, Gaia, ADS |
+| `pagesize` + `page=1` keyword | MAST observations and catalogs |
+| `maxrec` keyword | TAP and SIA queries (SIMBAD, HEASARC, IRSA, ALMA) |
+| `TOP n` added to ADQL/SQL that has no `TOP` | Gaia `launch_job`, ESA Hubble, XMM-Newton, SDSS `query_sql` |
+
+The server asks for one row more than `max_rows`. If that extra row comes back, the table is
+marked `truncated` and `total_rows` is `null`, because the archive was never asked how many rows
+exist. `limits.row_limit_in_query` names the mechanism used (`null` when the function has none
+and rows were cut after the result arrived); `astroquery_get_function_info` shows it per
+function. A limit you pass yourself (`pagesize`, `maxrec`, `TOP` in your ADQL) is left alone.
+
+For example, a 2° SIMBAD cone search now fetches 21 rows instead of 58,928, a 1° MAST region
+search peaks at about 145 MB of memory instead of about 7.5 GB, and `ads_get_paper` for a paper
+with 14,000 citations drops from about 420 KB to about 7 KB.
+
+`ads_get_paper` leaves the list of citing papers out unless `include_citations=True`
+(`citation_count` is always returned); raise `max_items` to get more of them.
+
+Server-wide defaults can be changed in the config file (`ASTROQUERY_MCP_CONFIG`):
+
+```yaml
+limits:
+  max_rows: 20
+  max_items: 50
+```
+
+All of this lives in `limits.py` (the `Limits` object and the pushdown rules) and
+`utils/table_utils.py` (where the limits are applied to a table).
+
+### Allowed Functions
+
+`astroquery_execute` only runs functions that `astroquery_list_functions` shows for the module.
+Other names, such as private helpers or low-level request methods, are refused with a
+`VALIDATION_ERROR`.
 
 ### Science Products (Artifacts)
 
@@ -433,7 +478,7 @@ def prepare_argument(value: Any, param_name: str) -> Any:
         return value  # Already a string path
     return value
 
-# executor.py - result serialization
+# serialization.py - result serialization
 def serialize_result(result: Any) -> Any:
     if isinstance(result, pd.DataFrame):
         return {
@@ -549,7 +594,9 @@ defaults:
 astroquery_mcp/
 ├── server.py              # Main MCP server (FastMCP)
 ├── introspection.py       # Function discovery via reflection
-├── executor.py            # Dynamic function execution
+├── executor.py            # Dynamic function execution (allowlist, limits pushdown)
+├── limits.py              # Response size limits and how they reach each archive
+├── serialization.py       # Results → JSON; science products → artifacts
 ├── config.py             # Configuration management
 ├── auth.py               # Authentication handling
 ├── http_client.py        # HTTP client with retry logic

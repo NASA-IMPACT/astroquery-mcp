@@ -6,6 +6,8 @@ import math
 from astropy.table import Table
 import numpy as np
 
+from limits import Limits
+
 
 def _make_serializable(value: Any) -> Any:
     """Convert a value to a JSON-serializable format.
@@ -47,11 +49,33 @@ def _make_serializable(value: Any) -> Any:
     return value
 
 
-def table_to_records(table: Table | None) -> list[dict[str, Any]]:
+def _cap_cell(value: Any, column: str, limits: Limits, cut: dict[str, dict[str, int]]) -> Any:
+    """Shorten a list or text cell to the limits; note the column and its longest value in `cut`."""
+    if isinstance(value, list):
+        kind, cap = "max_items", limits.max_items
+    elif isinstance(value, str):
+        kind, cap = "max_chars", limits.max_chars
+    else:
+        return value
+    if cap is None or len(value) <= cap:
+        return value
+    note = cut.setdefault(column, {kind: cap, "longest": 0})
+    note["longest"] = max(note["longest"], len(value))
+    return value[:cap] + "..." if isinstance(value, str) else value[:cap]
+
+
+def table_to_records(
+    table: Table | None,
+    limits: Limits | None = None,
+    cut: dict[str, dict[str, int]] | None = None,
+) -> list[dict[str, Any]]:
     """Convert an Astropy Table to a list of dictionaries (records).
 
     Args:
         table: Astropy Table to convert.
+        limits: If set, list cells are cut to max_items elements and text cells to max_chars.
+        cut: Filled with {column: {"max_items" or "max_chars": cap, "longest": size}} for every
+            column that had a cell shortened.
 
     Returns:
         List of dictionaries, one per row.
@@ -59,34 +83,22 @@ def table_to_records(table: Table | None) -> list[dict[str, Any]]:
     if table is None or len(table) == 0:
         return []
 
+    limits = limits or Limits()
+    cut = {} if cut is None else cut
     records = []
     columns = table.colnames
 
     for row in table:
         record = {}
         for col in columns:
-            value = row[col]
-            record[col] = _make_serializable(value)
+            record[col] = _cap_cell(_make_serializable(row[col]), col, limits, cut)
         records.append(record)
 
     return records
 
 
-def table_to_dict(table: Table | None, max_rows: int | None = None) -> dict[str, Any]:
-    """Convert an Astropy Table to a dictionary with metadata.
-
-    Args:
-        table: Astropy Table to convert.
-        max_rows: If set, convert only the first max_rows rows and add 'total_rows' and
-            'truncated' so callers can tell rows were dropped.
-
-    Returns:
-        Dictionary with 'columns', 'data', 'meta' and 'row_count' (rows in 'data') keys.
-    """
-    if table is None:
-        return {"columns": [], "data": [], "meta": {}, "row_count": 0}
-
-    # Extract column information
+def _describe_columns(table: Table) -> list[dict[str, Any]]:
+    """Name, dtype and, when set, unit and description of every column."""
     columns = []
     for col in table.colnames:
         col_info = {
@@ -98,10 +110,39 @@ def table_to_dict(table: Table | None, max_rows: int | None = None) -> dict[str,
         if table[col].description:
             col_info["description"] = table[col].description
         columns.append(col_info)
+    return columns
+
+
+def table_to_dict(
+    table: Table | None,
+    limits: Limits | None = None,
+    fetch_rows: int | None = None,
+) -> dict[str, Any]:
+    """Convert an Astropy Table to a dictionary with metadata, applying size limits.
+
+    Args:
+        table: Astropy Table to convert.
+        limits: Rows, list cells and text cells are cut to these. With max_rows set, the
+            result also has 'total_rows' and 'truncated' so callers can tell rows were dropped.
+        fetch_rows: Row limit that was put into the query itself. A table with exactly that
+            many rows was cut by the archive, so its real size is unknown (total_rows None).
+
+    Returns:
+        Dictionary with 'columns', 'data', 'meta' and 'row_count' (rows in 'data') keys, plus
+        'truncated_columns' when cells were shortened.
+    """
+    if table is None:
+        return {"columns": [], "data": [], "meta": {}, "row_count": 0}
+
+    limits = limits or Limits()
+    max_rows = limits.max_rows
+
+    columns = _describe_columns(table)
 
     # Convert data (truncate first so huge tables are never fully converted)
     total_rows = len(table)
-    data = table_to_records(table[:max_rows] if max_rows is not None else table)
+    cut: dict[str, dict[str, int]] = {}
+    data = table_to_records(table[:max_rows] if max_rows is not None else table, limits, cut)
 
     # Extract metadata
     meta = {}
@@ -116,8 +157,10 @@ def table_to_dict(table: Table | None, max_rows: int | None = None) -> dict[str,
         "row_count": len(data),
     }
     if max_rows is not None:
-        result["total_rows"] = total_rows
+        result["total_rows"] = None if total_rows == fetch_rows else total_rows
         result["truncated"] = total_rows > len(data)
+    if cut:
+        result["truncated_columns"] = cut
     return result
 
 

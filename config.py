@@ -69,6 +69,16 @@ class ArtifactsConfig(BaseModel):
     )
 
 
+class LimitsConfig(BaseModel):
+    """Default response size limits; tools use these when a call does not pass its own."""
+
+    max_rows: int | None = Field(default=20, description="Rows kept per result table")
+    max_items: int | None = Field(
+        default=50, description="Elements kept per list-valued cell (authors, citations, arrays)"
+    )
+    max_chars: int | None = Field(default=None, description="Characters kept per text cell")
+
+
 class ServiceConfig(BaseModel):
     """Complete service configuration."""
 
@@ -79,6 +89,7 @@ class ServiceConfig(BaseModel):
     rate_limits: dict[str, RateLimitConfig] = Field(default_factory=dict)
     simbad: SimbadConfig = Field(default_factory=SimbadConfig)
     artifacts: ArtifactsConfig = Field(default_factory=ArtifactsConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
 
 
 def get_default_config() -> dict[str, Any]:

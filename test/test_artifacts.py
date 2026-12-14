@@ -18,7 +18,8 @@ from fastmcp import Client
 import executor
 import server
 from artifacts import ArtifactCall, get_store, guess_content_type
-from executor import execute_function, serialize_result
+from executor import execute_function
+from serialization import serialize_result
 from introspection import function_kind
 
 DESCRIPTOR_FIELDS = {

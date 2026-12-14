@@ -6,16 +6,16 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.table import Table
 
-import executor
 from executor import (
     execute_function,
     get_function_info,
     list_modules,
     prepare_argument,
-    serialize_result,
 )
 from introspection import ASTROQUERY_MODULES, introspect_class
+from limits import Limits
 from models.errors import ErrorCode, MCPError
+from serialization import serialize_result
 
 
 class TestPrepareArgument:
@@ -75,22 +75,22 @@ class TestMaxRows:
     big = Table({"a": list(range(30))})
 
     def test_single_table(self):
-        result = serialize_result(self.big, max_rows=10)
+        result = serialize_result(self.big, limits=Limits(max_rows=10))
         assert (result["row_count"], result["total_rows"], result["truncated"]) == (10, 30, True)
         assert result["data"][-1] == {"a": 9}
 
     def test_small_table_not_marked_truncated(self):
-        result = serialize_result(Table({"a": [1, 2]}), max_rows=10)
+        result = serialize_result(Table({"a": [1, 2]}), limits=Limits(max_rows=10))
         assert (result["row_count"], result["total_rows"], result["truncated"]) == (2, 2, False)
 
     def test_list_of_tables(self):
         # VizieR returns a TableList (a list of tables)
-        result = serialize_result([self.big, self.big], max_rows=3)
+        result = serialize_result([self.big, self.big], limits=Limits(max_rows=3))
         assert [r["row_count"] for r in result] == [3, 3]
 
     def test_tables_nested_in_dict(self):
         # Gaia load_data returns {name: [Table, ...]}
-        result = serialize_result({"epoch_photometry": [self.big]}, max_rows=4)
+        result = serialize_result({"epoch_photometry": [self.big]}, limits=Limits(max_rows=4))
         assert result["epoch_photometry"][0]["row_count"] == 4
 
     def test_no_limit_by_default(self):
@@ -120,15 +120,12 @@ class TestDispatch:
         assert result["module_count"] == len(ASTROQUERY_MODULES)
         assert {m["name"] for m in result["modules"]} == set(ASTROQUERY_MODULES)
 
-    def test_get_function_info_describes_parameters(self, monkeypatch):
-        # Discovering every archive imports modules that reach out to servers; only introspect SIMBAD
-        monkeypatch.setattr(
-            executor, "discover_all_functions",
-            lambda: {"simbad": introspect_class("simbad", ASTROQUERY_MODULES["simbad"])},
-        )
+    def test_get_function_info_describes_parameters(self):
+        # Only SIMBAD is imported and introspected, not every archive
         info = get_function_info("simbad", "query_object")
         assert info["method"] == "query_object"
         assert "object_name" in {p["name"] for p in info["parameters"]}
+        assert info["row_limit_in_query"] == "ROW_LIMIT"
 
     def test_introspection_does_not_evaluate_properties(self, monkeypatch):
         # Simbad.hardlimit fetches TAP capabilities on access; an outage there once hid every SIMBAD tool
@@ -150,6 +147,6 @@ class TestDispatch:
         functions = introspect_class("fake", "fake_archive.FakeArchive")
         assert [f.method_name for f in functions] == ["query_object"]
 
-    def test_get_function_info_unknown(self, monkeypatch):
-        monkeypatch.setattr(executor, "discover_all_functions", lambda: {"simbad": []})
+    def test_get_function_info_unknown(self):
         assert "error" in get_function_info("simbad", "no_such_function")
+        assert "error" in get_function_info("not_a_module", "query_object")

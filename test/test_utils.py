@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 from astropy.table import MaskedColumn, Table
 
-from ads_tools import filter_ads_result
+from ads_tools import papers_from_table
+from limits import Limits
 from models.errors import ErrorCode, MCPError
 from utils.coord_utils import angular_separation, parse_coordinates, validate_coordinates
 from utils.table_utils import limit_table, select_columns, table_to_dict
@@ -66,20 +67,21 @@ class TestFilterAdsResult:
         )
 
     def test_empty(self):
-        assert filter_ads_result(None)["count"] == 0
+        result = papers_from_table(None, Limits())
+        assert (result["row_count"], result["results"], result["truncated"]) == (0, [], False)
 
-    def test_limits_rows_and_fields(self, papers):
-        result = filter_ads_result(papers, fields=["bibcode", "missing"], max_results=2)
-        assert result["count"] == 2
-        assert result["truncated"] is True
-        assert result["fields"] == ["bibcode"]
-        assert result["results"][0] == {"bibcode": "2020A"}
+    def test_limits_rows(self, papers):
+        result = papers_from_table(papers["bibcode", "citation_count"], Limits(max_rows=2))
+        assert (result["row_count"], result["total_rows"], result["truncated"]) == (2, 3, True)
+        assert result["fields"] == ["bibcode", "citation_count"]
+        assert result["results"][0] == {"bibcode": "2020A", "citation_count": 5}
 
     def test_truncates_abstracts(self, papers):
-        result = filter_ads_result(papers, truncate_abstract=20)
+        result = papers_from_table(papers, Limits(max_chars=20))
         assert result["results"][0]["abstract"] == "x" * 20 + "..."
         assert result["results"][1]["abstract"] == "short"
+        assert result["truncated_columns"] == {"abstract": {"max_chars": 20, "longest": 500}}
 
     def test_numpy_values_become_python(self, papers):
-        value = filter_ads_result(papers)["results"][0]["citation_count"]
+        value = papers_from_table(papers, Limits())["results"][0]["citation_count"]
         assert type(value) is int

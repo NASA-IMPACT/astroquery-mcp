@@ -1,36 +1,27 @@
-"""Execute astroquery functions dynamically and serialize results."""
+"""Look up and run astroquery functions; only functions the introspection exposes can run."""
 
-import importlib
 import inspect
-import io
 import logging
-from pathlib import Path
 from typing import Any
 
-import numpy as np
-from astropy.io import fits
-from astropy.table import Table
 from astropy.coordinates import SkyCoord
 from astropy import units as u
 
-from artifacts import COMPRESSION_EXTENSIONS, ArtifactCall, filename_from_url, get_store, working_directory
-from introspection import ASTROQUERY_MODULES, discover_all_functions, function_kind
-from utils.table_utils import table_to_dict
+from artifacts import ArtifactCall, get_store, working_directory
+from introspection import ASTROQUERY_MODULES, FunctionInfo, introspect_object, load_class
+from limits import Limits, find_row_limit, row_limit_pushdown
 from models.errors import MCPError, ErrorCode
+from serialization import note_table_urls, serialize_result
 
 logger = logging.getLogger(__name__)
 
 # Output-folder parameters of retrieval functions; pointed at the per-call artifact directory
 DOWNLOAD_DIR_PARAMS = ("download_dir", "savedir", "folder", "location")
-# Table columns that pair a downloaded file with its source URL (e.g. MAST download_products)
-LOCAL_PATH_COLUMNS = ("Local Path", "local_path", "LocalPath")
-URL_COLUMNS = ("URL", "url", "access_url")
-# Results this small stay inline; anything bigger is stored as an artifact
-MAX_INLINE_BYTES = 4096
-MAX_INLINE_ARRAY_SIZE = 1000
 
 # Cache for loaded classes
 _class_cache: dict[str, Any] = {}
+# Per module: the object that was introspected and the functions it exposes, by method name
+_exposed_cache: dict[str, tuple[Any, dict[str, FunctionInfo]]] = {}
 
 
 def get_class_instance(module_name: str) -> Any:
@@ -54,21 +45,9 @@ def get_class_instance(module_name: str) -> Any:
             suggestion=f"Available modules: {', '.join(ASTROQUERY_MODULES.keys())}",
         )
 
-    class_path = ASTROQUERY_MODULES[module_name]
-
     try:
-        parts = class_path.rsplit(".", 1)
-        if len(parts) == 2:
-            module_path, class_name = parts
-            module = importlib.import_module(module_path)
-            cls = getattr(module, class_name)
-        else:
-            cls = importlib.import_module(class_path)
-
-        _class_cache[module_name] = cls
-        return cls
-
-    except ImportError as e:
+        cls = load_class(ASTROQUERY_MODULES[module_name])
+    except Exception as e:
         raise MCPError(
             code=ErrorCode.SERVICE_ERROR,
             message=f"Could not import {module_name}: {e}",
@@ -76,6 +55,23 @@ def get_class_instance(module_name: str) -> Any:
             recoverable=False,
             suggestion="Check that astroquery is installed with required extras",
         )
+    _class_cache[module_name] = cls
+    return cls
+
+
+def exposed_functions(module_name: str) -> dict[str, FunctionInfo]:
+    """The functions of a module that clients may see and run, by method name.
+
+    Only this module is imported and introspected, and the answer is cached.
+    """
+    cls = get_class_instance(module_name)
+    cached = _exposed_cache.get(module_name)
+    if cached is not None and cached[0] is cls:
+        return cached[1]
+    class_name = ASTROQUERY_MODULES.get(module_name, module_name).rsplit(".", 1)[-1]
+    functions = {f.method_name: f for f in introspect_object(module_name, cls, class_name)}
+    _exposed_cache[module_name] = (cls, functions)
+    return functions
 
 
 def prepare_argument(value: Any, param_name: str) -> Any:
@@ -133,169 +129,6 @@ def prepare_argument(value: Any, param_name: str) -> Any:
     return value
 
 
-def _is_file_container(value: Any) -> bool:
-    return type(value).__name__ == "FileContainer" and hasattr(value, "get_string")
-
-
-def _existing_file(value: str, artifacts: ArtifactCall) -> Path | None:
-    """Return the file a returned string points at (absolute, or relative to the call dir)."""
-    if not artifacts.accept_paths or not value or len(value) > 1024 or "\n" in value or "\x00" in value:
-        return None
-    candidates = [Path(value)]
-    if artifacts.has_dir and not Path(value).is_absolute():
-        candidates.insert(0, artifacts.dir / value)
-    for path in candidates:
-        try:
-            if path.is_file():
-                return path
-        except OSError:
-            continue
-    return None
-
-
-def _note_table_urls(result: Any, artifacts: ArtifactCall) -> None:
-    """Remember source URLs listed next to local paths in result tables."""
-    tables = result if isinstance(result, list) else [result]
-    for table in tables:
-        if not isinstance(table, Table):
-            continue
-        path_col = next((c for c in LOCAL_PATH_COLUMNS if c in table.colnames), None)
-        url_col = next((c for c in URL_COLUMNS if c in table.colnames), None)
-        if not (path_col and url_col):
-            continue
-        for row in table:
-            path, url = row[path_col], row[url_col]
-            if isinstance(path, str) and isinstance(url, str) and path and url:
-                artifacts.note_url(path, url)
-
-
-def _artifact_ref(descriptor: dict[str, Any]) -> dict[str, Any]:
-    return {"artifact_id": descriptor["artifact_id"], "filename": descriptor["filename"]}
-
-
-def _store_product(result: Any, artifacts: ArtifactCall) -> dict[str, Any] | None:
-    """Store a science product as an artifact; return a reference, or None if not a product."""
-    archive = artifacts.archive
-    if _is_file_container(result):
-        url = str(result._target)
-        data = result.get_string()
-        filename = filename_from_url(url, f"{archive}_product")
-        # get_readable_fileobj decompresses, so the stored file is not compressed
-        for ext in COMPRESSION_EXTENSIONS:
-            if filename.lower().endswith(ext):
-                filename = filename[: -len(ext)]
-        data = data if isinstance(data, bytes) else data.encode()
-        return _artifact_ref(artifacts.add_bytes(data, filename, url))
-    if isinstance(result, fits.HDUList):
-        return _artifact_ref(artifacts.add_hdulist(result, f"{archive}_product.fits"))
-    if isinstance(result, fits.PrimaryHDU):
-        return _artifact_ref(artifacts.add_hdulist(fits.HDUList([result]), f"{archive}_product.fits"))
-    if isinstance(result, fits.hdu.base.ExtensionHDU):
-        return _artifact_ref(artifacts.add_hdulist(fits.HDUList([fits.PrimaryHDU(), result]), f"{archive}_product.fits"))
-    if isinstance(result, (bytes, bytearray)):
-        data = bytes(result)
-        filename = f"{archive}_product" if data[:9] == b"SIMPLE  =" else f"{archive}_product.bin"
-        return _artifact_ref(artifacts.add_bytes(data, filename))
-    if isinstance(result, np.ndarray) and result.size > MAX_INLINE_ARRAY_SIZE:
-        buffer = io.BytesIO()
-        np.save(buffer, result, allow_pickle=False)
-        descriptor = artifacts.add_bytes(buffer.getvalue(), f"{archive}_array.npy")
-        return {**_artifact_ref(descriptor), "shape": list(result.shape), "dtype": str(result.dtype)}
-    return None
-
-
-def serialize_result(
-    result: Any,
-    artifacts: ArtifactCall | None = None,
-    max_rows: int | None = None,
-) -> Any:
-    """Serialize astroquery results to JSON-compatible format.
-
-    Handles Astropy Tables, SkyCoords, Quantities, etc. Science products (FITS HDULists, lazy
-    FileContainers, binary blobs, large arrays, paths to downloaded files) are never inlined:
-    they are stored in the artifact store and replaced by {"artifact_id", "filename"} references.
-    Every table, at any nesting level, is cut to max_rows rows (None = no limit).
-    """
-    if result is None:
-        return None
-
-    if artifacts is None:
-        artifacts = ArtifactCall(get_store(), "unknown")
-
-    # Short text responses stay inline; binary or large payloads become artifacts
-    if isinstance(result, (bytes, bytearray)) and len(result) <= MAX_INLINE_BYTES and b"\x00" not in result:
-        try:
-            return bytes(result).decode("utf-8")
-        except UnicodeDecodeError:
-            pass
-
-    product = _store_product(result, artifacts)
-    if product is not None:
-        return product
-
-    # Path to a file the library downloaded
-    if isinstance(result, str) and (path := _existing_file(result, artifacts)):
-        return _artifact_ref(artifacts.add_file(path))
-
-    # Astropy Table
-    if isinstance(result, Table):
-        return table_to_dict(result, max_rows)
-
-    # List of Tables
-    if isinstance(result, list) and result and all(isinstance(t, Table) for t in result):
-        return [table_to_dict(t, max_rows) for t in result]
-
-    # SkyCoord - provide rich output with multiple formats
-    if isinstance(result, SkyCoord):
-        # Handle both single coordinates and arrays
-        if result.isscalar:
-            return {
-                "ra_deg": float(result.ra.deg),
-                "dec_deg": float(result.dec.deg),
-                "ra_hms": result.ra.to_string(unit=u.hour, sep="hms", precision=2),
-                "dec_dms": result.dec.to_string(unit=u.deg, sep="dms", precision=1),
-                "frame": result.frame.name,
-                "galactic": {
-                    "l": float(result.galactic.l.deg),
-                    "b": float(result.galactic.b.deg),
-                },
-                "hmsdms": result.to_string("hmsdms"),
-                "decimal": result.to_string("decimal", precision=4),
-            }
-        else:
-            # Array of coordinates
-            return {
-                "count": len(result),
-                "ra_deg": result.ra.deg.tolist(),
-                "dec_deg": result.dec.deg.tolist(),
-                "frame": result.frame.name,
-            }
-
-    # Astropy Quantity
-    if hasattr(result, "value") and hasattr(result, "unit"):
-        if np.ndim(result.value) == 0:
-            return {"value": float(result.value), "unit": str(result.unit)}
-        return {"value": serialize_result(np.asarray(result.value), artifacts, max_rows), "unit": str(result.unit)}
-
-    # Small numpy arrays inline (large ones were stored above)
-    if isinstance(result, np.ndarray):
-        return result.tolist()
-
-    # Dict - recursively serialize
-    if isinstance(result, dict):
-        return {k: serialize_result(v, artifacts, max_rows) for k, v in result.items()}
-
-    # List/tuple - recursively serialize
-    if isinstance(result, (list, tuple)):
-        return [serialize_result(item, artifacts, max_rows) for item in result]
-
-    # Numpy types
-    if hasattr(result, "item"):
-        return result.item()
-
-    return result
-
-
 def _resolve_method(cls: Any, function_name: str, kind: str) -> Any:
     """For retrieval functions with an `_async` twin (NED/SDSS get_images, get_spectra, ...),
     call the twin: it returns lazy FileContainers that keep the source URL, instead of parsed
@@ -323,32 +156,41 @@ def _call(method: Any, params: dict[str, Any], kind: str, artifacts: ArtifactCal
         return method(**params)
 
 
+def _require_exposed(module_name: str, function_name: str) -> FunctionInfo:
+    """Return the function's info, or refuse: only functions that list_functions shows may run."""
+    info = exposed_functions(module_name).get(function_name)
+    if info is None:
+        raise MCPError(
+            code=ErrorCode.VALIDATION_ERROR,
+            message=f"Function not available: {module_name}.{function_name}",
+            service="executor",
+            recoverable=False,
+            suggestion=f"Use astroquery_list_functions('{module_name}') to see the functions that can be run",
+        )
+    return info
+
+
 def execute_function(
     module_name: str,
     function_name: str,
     params: dict[str, Any] | None = None,
     max_rows: int | None = None,
+    max_items: int | None = None,
 ) -> dict[str, Any]:
     """Execute an astroquery function dynamically.
 
     Args:
         module_name: Short module name (e.g., 'simbad')
-        function_name: Method name (e.g., 'query_object')
+        function_name: Method name (e.g., 'query_object'); must be one `list_functions` shows
         params: Parameters to pass to the function
-        max_rows: Maximum rows kept per result table (None = no limit)
+        max_rows: Maximum rows kept per result table (None = server default)
+        max_items: Maximum elements kept per list-valued table cell (None = server default)
 
     Returns:
         Serialized result with metadata.
     """
     params = params or {}
-    if max_rows is not None and max_rows < 1:
-        raise MCPError(
-            code=ErrorCode.VALIDATION_ERROR,
-            message=f"max_rows must be at least 1, got {max_rows}",
-            service="executor",
-            recoverable=False,
-            suggestion="Pass a positive max_rows, or narrow the query",
-        )
+    limits = Limits.resolve(max_rows, max_items)
 
     try:
         # Configure authentication on-demand for services that need it
@@ -368,17 +210,8 @@ def execute_function(
         # Get the class/instance
         cls = get_class_instance(module_name)
 
-        # Get the method
-        kind = function_kind(function_name)
+        kind = _require_exposed(module_name, function_name).kind
         method = _resolve_method(cls, function_name, kind)
-        if method is None:
-            raise MCPError(
-                code=ErrorCode.VALIDATION_ERROR,
-                message=f"Function not found: {module_name}.{function_name}",
-                service="executor",
-                recoverable=False,
-                suggestion=f"Use list_functions to see available functions",
-            )
 
         # Prepare arguments
         prepared_params = {}
@@ -389,12 +222,14 @@ def execute_function(
 
         artifacts = ArtifactCall(get_store(), module_name, accept_paths=kind == "retrieval")
         try:
-            # Execute the function
-            result = _call(method, prepared_params, kind, artifacts)
+            # Execute the function; metadata queries carry the row limit to the archive
+            row_limit = limits.max_rows if kind == "metadata" else None
+            with row_limit_pushdown(cls, module_name, function_name, method, prepared_params, row_limit) as pushdown:
+                result = _call(method, prepared_params, kind, artifacts)
 
             # Serialize the result; products become artifacts, files written to the call dir too
-            _note_table_urls(result, artifacts)
-            serialized = serialize_result(result, artifacts, max_rows)
+            note_table_urls(result, artifacts)
+            serialized = serialize_result(result, artifacts, limits, pushdown.fetch_rows)
             artifacts.collect_dir()
         finally:
             artifacts.cleanup_if_empty()
@@ -405,6 +240,7 @@ def execute_function(
             "function": function_name,
             "kind": kind,
             "params": {k: str(v)[:100] for k, v in params.items()},  # Truncate for logging
+            "limits": {**limits.to_dict(), "row_limit_in_query": pushdown.via},
             "result": serialized,
         }
         if artifacts.descriptors:
@@ -420,7 +256,7 @@ def execute_function(
             message=f"Invalid parameters for {module_name}.{function_name}: {e}",
             service="executor",
             recoverable=False,
-            suggestion="Check parameter names and types using get_function_info",
+            suggestion="Check parameter names and types using astroquery_get_function_info",
             details={"params": list(params.keys())},
         )
     except Exception as e:
@@ -471,6 +307,30 @@ def list_modules() -> dict[str, Any]:
     }
 
 
+def _describe_function(f: FunctionInfo, brief: bool) -> dict[str, Any]:
+    """FunctionInfo as a response dict; `brief` shortens text for listings."""
+    described = {
+        "name": f.full_name,
+        "module": f.module_name,
+        "method": f.method_name,
+        "kind": f.kind,
+        "description": (f.description[:200] if f.description else "") if brief else f.description,
+        "parameters": [
+            {
+                "name": p.name,
+                "type": p.type_hint,
+                "required": not p.has_default,
+                "default": (str(p.default)[:50] if brief else str(p.default)) if p.has_default else None,
+                "description": p.description,
+            }
+            for p in f.parameters
+        ],
+    }
+    if not brief:
+        described["class"] = f.class_name
+    return described
+
+
 def list_functions(module_name: str | None = None) -> dict[str, Any]:
     """List available functions.
 
@@ -480,38 +340,20 @@ def list_functions(module_name: str | None = None) -> dict[str, Any]:
     Returns:
         Dict with function information.
     """
-    all_funcs = discover_all_functions()
-
     if module_name:
-        if module_name not in all_funcs:
+        if module_name not in ASTROQUERY_MODULES:
             return {"functions": [], "error": f"Module not found: {module_name}"}
-        funcs = all_funcs[module_name]
+        funcs = list(exposed_functions(module_name).values())
     else:
         funcs = []
-        for module_funcs in all_funcs.values():
-            funcs.extend(module_funcs)
+        for name in ASTROQUERY_MODULES:
+            try:
+                funcs.extend(exposed_functions(name).values())
+            except MCPError as e:
+                # One archive failing to import must not hide the others
+                logger.warning(f"Skipping {name}: {e.message}")
 
-    # Convert to serializable format
-    function_list = []
-    for f in funcs:
-        function_list.append({
-            "name": f.full_name,
-            "module": f.module_name,
-            "method": f.method_name,
-            "kind": f.kind,
-            "description": f.description[:200] if f.description else "",
-            "parameters": [
-                {
-                    "name": p.name,
-                    "type": p.type_hint,
-                    "required": not p.has_default,
-                    "default": str(p.default)[:50] if p.has_default else None,
-                    "description": p.description,
-                }
-                for p in f.parameters
-            ],
-        })
-
+    function_list = [_describe_function(f, brief=True) for f in funcs]
     return {
         "function_count": len(function_list),
         "functions": function_list,
@@ -526,32 +368,20 @@ def get_function_info(module_name: str, function_name: str) -> dict[str, Any]:
         function_name: Function name
 
     Returns:
-        Detailed function information.
+        Detailed function information, including how the row limit reaches the archive.
     """
-    all_funcs = discover_all_functions()
-
-    if module_name not in all_funcs:
+    if module_name not in ASTROQUERY_MODULES:
         return {"error": f"Module not found: {module_name}"}
 
-    for f in all_funcs[module_name]:
-        if f.method_name == function_name:
-            return {
-                "name": f.full_name,
-                "module": f.module_name,
-                "class": f.class_name,
-                "method": f.method_name,
-                "kind": f.kind,
-                "description": f.description,
-                "parameters": [
-                    {
-                        "name": p.name,
-                        "type": p.type_hint,
-                        "required": not p.has_default,
-                        "default": str(p.default) if p.has_default else None,
-                        "description": p.description,
-                    }
-                    for p in f.parameters
-                ],
-            }
+    f = exposed_functions(module_name).get(function_name)
+    if f is None:
+        return {"error": f"Function not found: {module_name}.{function_name}"}
 
-    return {"error": f"Function not found: {module_name}.{function_name}"}
+    described = _describe_function(f, brief=False)
+    # None: the archive sends the full result and max_rows is applied afterwards
+    described["row_limit_in_query"] = None
+    if f.kind == "metadata":
+        mechanism = find_row_limit(get_class_instance(module_name), module_name, function_name, f.callable)
+        if mechanism is not None:
+            described["row_limit_in_query"] = "TOP" if mechanism[0] == "query_text" else mechanism[1]
+    return described

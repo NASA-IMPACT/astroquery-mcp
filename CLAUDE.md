@@ -10,7 +10,9 @@
 **Core MCP Server** (dynamic introspection-based):
 - `server.py` - MCP server, tool registry, request handling
 - `introspection.py` - Discovers Python package functions dynamically
-- `executor.py` - Executes discovered functions, handles parameter conversion
+- `executor.py` - Executes discovered functions, handles parameter conversion. Runs only functions `exposed_functions()` returns (the same list `astroquery_list_functions` shows)
+- `limits.py` - Response size limits (`Limits`: max_rows, max_items, max_chars) and row-limit pushdown into queries (`row_limit_pushdown()`: kwarg / attribute / `TOP` in ADQL)
+- `serialization.py` - `serialize_result()`: results to JSON, science products to artifact references
 - `artifacts.py` - Artifact store: science products (FITS, downloads, binary) are saved to disk and returned as descriptors, never inlined. Served via the `astroquery://artifacts/{id}` MCP resource
 - `main.py` - Entry point
 
@@ -38,7 +40,9 @@
 - `.github/workflows/docs.yml` - On release: deploys site to GitHub Pages and syncs `build/wiki` to the GitHub wiki
 - Tool docstrings in `server.py` ARE the docs: keep Args/Returns/Examples sections accurate
 
-**Metadata vs retrieval**: `introspection.function_kind()` labels methods (regex `RETRIEVAL_METHOD_RE`). Retrieval calls run in a fresh per-call store folder; results go through `serialize_result()`, which turns products into artifact references. New product types → extend `_store_product()` in executor.py, not new tools
+**Metadata vs retrieval**: `introspection.function_kind()` labels methods (regex `RETRIEVAL_METHOD_RE`). Retrieval calls run in a fresh per-call store folder; results go through `serialize_result()`, which turns products into artifact references. New product types → extend `_store_product()` in serialization.py, not new tools
+
+**Limits**: every tool builds one `Limits` (defaults from config `limits:`) and reports cuts the same way (`row_count`, `truncated`, `total_rows`, `truncated_columns`, `limits`). New cap → add a field to `Limits`, apply it in `utils/table_utils.table_to_dict()`. New way an archive spells "at most N rows" → extend the tables at the top of `limits.py`. Don't trim results inside individual tools
 
 **Key Pattern**: Server uses introspection to auto-expose Python packages as MCP tools. Changes to add functionality usually go in executor/introspection, not new tool files.
 
